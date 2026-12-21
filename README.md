@@ -45,13 +45,15 @@ python3 tools/query_pet.py 443 --all
 
 ```bash
 python3 tools/sync_wiki.py            # 只比对
-python3 tools/sync_wiki.py --apply    # 写入 data/wiki_modules
-python3 tools/s5_sync.py --xlsx --dry-run  # 预览表格候选
-python3 tools/s5_sync.py              # 按新图鉴同步 S5 与 Excel（需 openpyxl）
-python3 tools/s5_sync.py --s4         # 按 Catalog 重建 data/seasons/S4Season.lua
+python3 tools/sync_wiki.py --apply && python3 tools/s5_sync.py --s4 --season --xlsx
+python3 tools/s5_sync.py --xlsx --dry-run  # 预览 Excel 单元格差异
+python3 -m unittest discover -s tools -p test_sync.py
+python3 tools/build_site_data.py
 ```
 
-默认查询全部来源。`--source catalog` 只查 WIKI EditableCatalog，`--source seasons` 查所有独立赛季文件；`--season S5` 可限制到单个赛季。查询适配器自动发现 `data/seasons/S数字Season.lua`，因此添加 `S5Season.lua`、`S6Season.lua` 后无需修改脚本中的赛季列表。多来源记录按 `pet_id` 路由到统一视图，赛季文件中的非空字段优先，原始 Lua 文件仍独立保存。
+完整同步需要 openpyxl。每次成功校验上游后都运行衍生同步，即使 Wiki 修订未变也可修复 Excel 的实际差异。API 响应不全、返回错误或现行模块缺页时会退出，停止这次衍生同步。明确缺页的历史归档继续保留。
+
+默认查询全部来源。`--source catalog` 只查 WIKI EditableCatalog，`--source seasons` 查所有独立赛季文件；`--season S5` 可限制到单个赛季。查询适配器自动发现 `data/seasons/S数字Season.lua`，因此添加 `S5Season.lua`、`S6Season.lua` 后无需修改脚本中的赛季列表。多来源记录按 `pet_id` 路由到统一视图，现行 Wiki 的明确字段优先，独立赛季文件补足缺项。
 
 数字参数按图鉴编号查询；名称支持部分匹配；`pet_` 参数按精灵 ID 查询。多个形态可用 `--all` 显示。
 
@@ -103,15 +105,15 @@ python3 -m http.server 8000 --directory site
 
 ### 独立赛季数据
 
-`data/seasons/` 按赛季存放独立数据。`S4Season.lua` 保存 S4 月涌狂想赛季资料（图鉴 **443–468**，26 条）。`S5Season.lua` 按 `Pets/EditableOverview` 的 S5 标记收录 **41 个形态**，其中 9 个是编号 002–010 的「陪伴阿布的样子」。当前数据取自 `Pets/EditableCatalog`，本地旧压缩模块补充技能关联。已知星光值 32/41，另外 9 个活动形态的星光值和雌雄比例暂缺。480 鸡麻麻保留人工值 60（上游为 42），待复核。
+`data/seasons/` 按赛季存放独立数据。`S4Season.lua` 保存 S4 月涌狂想赛季资料（图鉴 **443–468**，26 条）。`S5Season.lua` 按 `Pets/EditableOverview` 的 S5 标记收录 **41 个形态**，其中 9 个是编号 002–010 的「陪伴阿布的样子」。当前数据取自 `Pets/EditableCatalog`，本地旧压缩模块补充技能关联。已知星光值 32/41，另外 9 个活动形态的星光值和雌雄比例暂缺。480 鸡麻麻按 EditableCatalog 修订 24175 采用星光值 42。手册、进化和版本记录可确认活动形态身份，尚无可归到这 9 个稳定 ID 的星光值或雌雄比例。
 
 Wiki 改版后，`Pets/data/Catalog`、`SeasonConfig` 和压缩包等历史文件仍保留。同步脚本遇到缺页不会删除本地文件。新增的 `EditableSettings`、`EditableIndex`、`EditableReferencePages` 和 `Codex/{Records,References}` 用于归档公开图鉴配置与引用逻辑。脚本仅解析 Lua 数据表，不执行模块。
 
-S4 文件从 WIKI Catalog 原始记录整理，并按项目约定补充 `starlight`（星光值）和 `review_gold`（洛克贝，星光值×50）。WIKI 原始数据与手工维护字段的来源不同，更新时应分别核对、分别保留。
+S4 文件保持原有收录范围，以 EditableCatalog 为准。Wiki 缺失的字段保留既有记录，包括无上游星光值的 466 果实立方人。
 
 ### 图鉴工作簿
 
-`data/spreadsheets/洛克王国世界图鉴Lite.xlsx` 汇总图鉴编号、家族、属性、蛋组、雌雄比例、身高体重、星光值、洛克贝、精灵蛋范围、赛季和分类等字段。按编号和完整形态名去重，S5 活动形态按精灵蛋来源和进化链归类。仓库 review_gold 为星光值 ×50，Excel 基础洛克贝为 ×75。
+`data/spreadsheets/洛克王国世界图鉴Lite.xlsx` 汇总图鉴编号、家族、属性、蛋组、雌雄比例、身高体重、星光值、洛克贝、精灵蛋范围、赛季和分类等字段。隐藏工作表 `_wiki_pet_ids` 将行键关联到稳定 Wiki ID，25 列主表布局照旧。首次建立映射使用编号和完整形态名，并识别已核验的历史别名。以后 Wiki 改名仍按 ID 更新原行。057 梦游和 058 梦悠悠的旧名按幽系及 298–420 g 蛋重对应穿旧睡衣的形态，星星睡衣另有独立 ID。工作簿分类记录获取方式，与 Lua 的生物分类口径不同，沿用既有分类。赛季采用 EditableOverview 的明确 S1–S5 标记，Wiki 未标赛季的记录保留原值。仓库 review_gold 为星光值 ×50，Excel 基础洛克贝为 ×75。
 
 ## 版权与许可
 
@@ -125,6 +127,6 @@ S4 文件从 WIKI Catalog 原始记录整理，并按项目约定补充 `starlig
 - WIKI 数据抓取开始时间：北京时间 2026-09-10 14:43:58（UTC+8）。
 - 最近一次 WIKI 核验为北京时间 2026-12-21 16:08:06（UTC+8），EditableCatalog 修订 24175，共 674 个有编号形态。
 - 最近一次赛季和工作簿同步为北京时间 2026-12-21 16:10:03（UTC+8），新增 9 个活动形态，Excel 共 600 条。494 呆呆铃、495 跳跳铃按 Wiki 补录星光值 32、56，496 铃兰夫人保留 80。
-- 每周一自动检测wiki更新，由PicoClaw驱动。
+- 本次衍生数据修正为北京时间 2026-12-21 20:24:44（UTC+8），依据 EditableCatalog 修订 24175、EditableOverview 修订 23735。Excel 仍有 600 条记录，校正 98 行的 108 个单元格。480 鸡麻麻更新为星光值 42，493 阿布的身高与体重按 Wiki 校正。
 - 更新规范：此后每次数据更新，均须在 README「更新时间」记录**完整详细时间**（北京时间，精确到秒并标注 UTC+8），不得以月/年级别的模糊时间代替。
 - 最新资料请查阅 [洛克王国世界 WIKI 精灵图鉴](https://wiki.biligame.com/nrc/精灵图鉴)。

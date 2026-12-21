@@ -186,8 +186,8 @@ def merge_tables(base, override):
 def load_pets(source="all", season=None):
     """Route each source through its adapter, then combine by stable pet ID.
 
-    Season-specific values take precedence at query time; the raw source files
-    remain separate and are never rewritten.
+    Explicit Wiki fields take precedence when both sources are selected.
+    Independent season files continue to supply missing fields.
     """
     sources = []
     if source in ("all", "catalog"):
@@ -198,8 +198,11 @@ def load_pets(source="all", season=None):
         sources = [entry for entry in sources if entry[1] == season]
 
     pets = {}
+    wiki = {}
     for label, season_name, path in sources:
         for pet_id, record in parse_source(path, label, season_name).items():
+            if path == CATALOG:
+                wiki[pet_id] = record
             current = pets.setdefault(pet_id, {"id": pet_id, "sources": []})
             if label not in current["sources"]:
                 current["sources"].append(label)
@@ -210,4 +213,11 @@ def load_pets(source="all", season=None):
                     continue
                 if field not in ("id", "source") and value not in (None, "", []):
                     current[field] = value
+    for pet_id, record in wiki.items():
+        current = pets[pet_id]
+        for field, value in record.items():
+            if field == "attributes":
+                current[field] = merge_tables(current[field], value)
+            elif field not in ("id", "source", "season") and value not in (None, "", []):
+                current[field] = value
     return pets

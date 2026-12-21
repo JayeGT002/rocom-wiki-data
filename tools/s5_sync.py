@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
-"""把 WIKI 的 S5 赛季数据同步到本地：生成 S5Season.lua，并追加到图鉴 Excel。
+"""将当前 WIKI 图鉴同步到独立赛季 Lua 和 Excel。
 
 S5 起 WIKI 改用「按赛季压缩模块」：模块:精灵图鉴/S5/配置 指向 数据/{精灵,辅助,...}，
 内容为 dragon-tuples-1 编码（字段名表 + [字段下标, 值] 元组）。本脚本负责解码。
 
 用法:
     python3 tools/s5_sync.py --season        # 只生成 S5Season.lua
-    python3 tools/s5_sync.py --xlsx          # 只追加 Excel 行
+    python3 tools/s5_sync.py --xlsx          # 只同步 Excel
     python3 tools/s5_sync.py                 # 两者都做
-    python3 tools/s5_sync.py --xlsx --dry-run # 只打印将要追加的行
+    python3 tools/s5_sync.py --xlsx --dry-run # 打印单元格差异
 
 依赖: 解析用标准库；写 Excel 需要 openpyxl（用 DSH 自带 Python 运行即可）。
 """
 
 import argparse
-from copy import copy
-import datetime as dt
 import json
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from luatab import array, lua_literal, parse_lua  # noqa: E402
+from workbook_sync import sync_workbook  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S5_DIR = os.path.join(ROOT, "data", "wiki_modules", "精灵图鉴", "S5")
@@ -69,7 +67,7 @@ def decode_packed(packed, object_tag=1, array_tag=2):
 
 
 def load_s5():
-    config = parse_lua(open(os.path.join(S5_DIR, "配置.lua"), encoding="utf-8").read())
+    config = parse_lua((Path(S5_DIR) / "配置.lua").read_text(encoding="utf-8"))
     season = config["seasons"][1] if isinstance(config["seasons"], dict) else config["seasons"][0]
     modules = season["modules"]
     object_tag = season.get("object_tag", 1)
@@ -77,7 +75,7 @@ def load_s5():
 
     def shard(key):
         path = os.path.join(S5_DIR, "数据", modules[key] + ".lua")
-        return decode_packed(parse_lua(open(path, encoding="utf-8").read()), object_tag, array_tag)
+        return decode_packed(parse_lua(Path(path).read_text(encoding="utf-8")), object_tag, array_tag)
 
     return config, shard("Roster"), shard("Aux"), shard("Arts"), shard("Gifts")
 
@@ -197,278 +195,119 @@ def make_row(record, family, season, category):
     ]
 
 
-def load_catalog_rows():
-    """从旧版 Catalog 里取 467/468（上次同步后才新增，属于 S4 末期的活动精灵）。"""
-    cat = parse_lua(open(os.path.join(ROOT, "data/wiki_modules/Pets/data/Catalog.lua"), encoding="utf-8").read())
-    chains = build_chains({"Evolutions": parse_lua(open(
-        os.path.join(ROOT, "data/wiki_modules/Pets/data/Evolutions.lua"), encoding="utf-8").read())})
-    rows = []
-    for _, pet in cat.items():
-        if str(pet.get("number")) not in ("467", "468"):
-            continue
-        rows.append(make_row(pet, family_name(pet, chains), "S4月涌狂想", "活动限定"))
-    return rows
+PETS = Path(ROOT) / "data/wiki_modules/Pets"
+SEASON_PATH = Path(ROOT) / "data/seasons/S5Season.lua"
+
+
+def read_catalog():
+    catalog = parse_lua((PETS / "EditableCatalog.lua").read_text(encoding="utf-8"))
+    for pid, pet in catalog.items():
+        if pet.get("id") != pid or not pet.get("number"):
+            raise ValueError(f"Wiki 图鉴编号或 ID 异常: {pid}")
+    return catalog
 
 
 def build_rows():
-    config, roster, aux, _, _ = load_s5()
-    pets = Path(ROOT) / "data/wiki_modules/Pets"
-    catalog = parse_lua((pets / "EditableCatalog.lua").read_text(encoding="utf-8"))
-    overview = parse_lua((pets / "EditableOverview.lua").read_text(encoding="utf-8"))
+    config, legacy, aux, _, _ = load_s5()
+    catalog = read_catalog()
+    overview = parse_lua((PETS / "EditableOverview.lua").read_text(encoding="utf-8"))
     ids = {pid for pid, meta in overview.items() if meta.get("season") == "S5"}
-    previous = parse_lua(Path(SEASON_PATH).read_text(encoding="utf-8")) if Path(SEASON_PATH).exists() else {}
+    previous = parse_lua(SEASON_PATH.read_text(encoding="utf-8")) if SEASON_PATH.exists() else {}
     missing = (previous.keys() - ids) | (ids - catalog.keys())
-    if missing:
-        raise ValueError(f"S5 数据不完整，需人工核验: {sorted(missing)}")
+    if not ids or missing:
+        raise ValueError(f"S5 数据不完整，需核验: {sorted(missing)}")
     chains = build_chains(aux)
-    manual = read_existing_fields()
-    current = {}
+    roster = {}
     for pid in sorted(ids):
         pet = catalog[pid]
-        if not pet.get("number") or pet.get("id") != pid:
-            raise ValueError(f"S5 编号或 ID 异常: {pid}")
-        # 保留旧压缩包独有的技能关联，其他字段使用新图鉴，人工字段优先。
-        current[pid] = {**roster.get(pid, {}), **pet, **manual.get(pid, {})}
+        # 现行图鉴优先，旧赛季与压缩包仅补足 Wiki 没有的字段。
+        roster[pid] = {**legacy.get(pid, {}), **previous.get(pid, {}), **pet}
+        starlight = roster[pid].get("starlight")
+        if starlight is not None:
+            roster[pid]["review_gold"] = starlight * 50
         if pet.get("stage") == 1 and pet.get("evolution_id"):
             chains[pet["evolution_id"]] = [pet]
-    roster = current
     cats = classify_roster(roster)
-    season_label = f"S5 {config['current']['name']}"
-    rows = load_catalog_rows()
-    for pid, pet in sorted(roster.items(), key=lambda kv: (int(kv[1]["number"]), kv[0])):
-        rows.append(make_row(pet, family_name(pet, chains), season_label, cats[pid]))
+    label = f"S5 {config['current']['name']}"
+    rows = {pid: make_row(pet, family_name(pet, chains), label, cats[pid])
+            for pid, pet in roster.items()}
     return rows, roster
 
 
-SEASON_PATH = os.path.join(ROOT, "data", "seasons", "S5Season.lua")
-MANUAL_KEYS = ("starlight", "review_gold", "gender_ratio")
-
-
-def read_existing_fields():
-    """读取现有 S5Season.lua 里手工维护的 starlight/review_gold。"""
-    if not os.path.exists(SEASON_PATH):
-        return {}
-    old = parse_lua(open(SEASON_PATH, encoding="utf-8").read())
-    kept = {}
-    for pid, pet in old.items():
-        if not isinstance(pet, dict):
-            continue
-        fields = {k: pet[k] for k in MANUAL_KEYS if pet.get(k) is not None}
-        if fields:
-            kept[pid] = fields
-    return kept
-
-
 def write_season(roster):
-    manual = read_existing_fields()
     header = [
         "-- S5 圣龙宝藏 赛季新增/改版精灵数据（对应图鉴 Excel 的 S5 行）",
         "-- 来源: 洛克王国世界WIKI 模块:Pets/EditableCatalog + EditableOverview，旧 S5 压缩包补充关联",
         "-- 范围: EditableOverview 标记为 S5 的形态",
-        "-- 维护: starlight / review_gold / gender_ratio 优先保留已有值，空缺从图鉴补充",
-        "-- 口径: review_gold = 星光值 ×50（数据仓口径）；站点展示/实测金币按 ×75 换算",
-        "-- 约定: 首领化形态（245、254、超能阿布）统一按星光值 80 计",
+        "-- 维护: Wiki 明确值优先，Wiki 缺项沿用既有记录",
+        "-- 口径: review_gold = 星光值 ×50（数据仓口径）；Excel 基础洛克贝按 ×75 换算",
         "-- 版权: 数据来自洛克王国世界WIKI，遵循 CC BY-NC-SA 4.0",
         "",
         "return {",
     ]
-    lines = []
     for pid, pet in sorted(roster.items(), key=lambda kv: (int(kv[1]["number"]), kv[0])):
-        merged = {**pet, **manual.get(pid, {})}
-        lines.append(f"{pid}={lua_literal(merged)},")
-    out = "\n".join(header + lines + ["}", ""])
-    with open(SEASON_PATH, "w", encoding="utf-8", newline="") as fh:
-        fh.write(out)
-    print(f"已生成 {SEASON_PATH}（{len(roster)} 条，{len(out.encode())} 字节；保留手工字段 {len(manual)} 条）")
-    validate_season()
-    return SEASON_PATH
-
-
-def validate_season():
-    data = parse_lua(open(SEASON_PATH, encoding="utf-8").read())
-    filled = [(pid, p) for pid, p in data.items() if p.get("starlight") is not None]
-    missing = [p for p in data.values() if p.get("starlight") is None]
-    bad = [(pid, p["starlight"], p.get("review_gold"))
-           for pid, p in filled if p.get("review_gold") != p["starlight"] * 50]
-    print(f"星光值进度: {len(filled)}/{len(data)}；review_gold 口径异常: {len(bad)}")
-    if bad:
-        for item in bad:
-            print("  口径异常:", item)
-    if missing:
-        nums = sorted({int(p["number"]) for p in missing})
-        print("  待补编号:", ", ".join(str(n) for n in nums))
-
-
-S4_MANUAL = {
-    # 466 果实立方人在 Catalog 里没有 starlight/review_gold；星光值取既有 Excel 的 60，
-    # 洛克贝按 Catalog 统一口径（星光值 ×50）补算为 3000。
-    "pet_000622": {"starlight": 60, "review_gold": 3000},
-}
+        header.append(f"{pid}={lua_literal(pet)},")
+    out = "\n".join(header + ["}", ""])
+    data = parse_lua(out)
+    if data.keys() != roster.keys() or any(
+        pet["review_gold"] != pet["starlight"] * 50
+        for pet in data.values() if pet.get("starlight") is not None
+    ):
+        raise ValueError("S5 序列化或 review_gold 口径校验失败")
+    if not SEASON_PATH.exists() or SEASON_PATH.read_text(encoding="utf-8") != out:
+        SEASON_PATH.write_text(out, encoding="utf-8")
+    print(f"S5 形态 {len(roster)}，有星光值 {sum('starlight' in pet for pet in data.values())}")
 
 
 def write_s4():
-    """从当前 Catalog 重新生成 S4Season.lua（443-468）。"""
-    cat = parse_lua(open(os.path.join(ROOT, "data/wiki_modules/Pets/data/Catalog.lua"), encoding="utf-8").read())
-    picks = {pid: pet for pid, pet in cat.items() if 443 <= int(pet.get("number", 0)) <= 468}
-    for pid, extra in S4_MANUAL.items():
-        if pid in picks:
-            picks[pid] = {**picks[pid], **extra}
+    """刷新原有 S4 收录，Wiki 缺项保留既有数据。"""
+    path = Path(ROOT) / "data/seasons/S4Season.lua"
+    original = path.read_text(encoding="utf-8")
+    previous = parse_lua(original)
+    catalog = read_catalog()
+    if previous.keys() - catalog.keys():
+        raise ValueError("S4 有历史记录未出现在现行图鉴，需先核验")
     header = [
         "-- S4 月涌狂想 赛季精灵数据（与 洛克王国世界图鉴Lite.xlsx 对齐）",
-        "-- 来源: 洛克王国世界WIKI Module:Pets/data/Catalog.lua（2026-11-14 复核）",
-        "-- 范围: 图鉴 443-468，共 26 个编号 / 26 个形态",
-        "-- 字段: 取自 Catalog；466 的星光值来自既有 Excel（Catalog 缺失），review_gold 按 ×50 补算",
+        "-- 来源: 洛克王国世界WIKI Module:Pets/EditableCatalog；保留既有 S4 收录范围",
+        "-- 字段: Wiki 明确值优先，缺项沿用既有数据；review_gold 按星光值 ×50",
         "-- 版权: 数据来自洛克王国世界WIKI + 手工补全, 遵循 CC BY-NC-SA 4.0",
         "",
         "return {",
     ]
-    lines = []
-    for pid, pet in sorted(picks.items(), key=lambda kv: (int(kv[1]["number"]), kv[0])):
-        lines.append(f"{pid}={lua_literal(pet)},")
-    out = "\n".join(header + lines + ["}", ""])
-    path = os.path.join(ROOT, "data", "seasons", "S4Season.lua")
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(out)
-    print(f"已生成 {path}（{len(picks)} 条，{len(out.encode())} 字节）")
-
-
-def append_xlsx(rows, dry_run=False):
-    try:
-        import openpyxl
-    except ImportError:
-        sys.exit("需要 openpyxl：请用 DSH 自带 Python 运行，例如 "
-                 "/Users/jayegt002/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3")
-    from openpyxl.styles import Alignment
-
-    wb = openpyxl.load_workbook(XLSX)
-    ws = wb["工作表1"]
-    existing = set()
-    for r in range(2, ws.max_row + 1):
-        n = ws.cell(r, 1).value
-        t = ws.cell(r, 2).value
-        if n is None:
-            continue
-        existing.add((int(n), str(t)))
-
-    pending = [row for row in rows if (row[0], str(row[1])) not in existing]
-    print(f"现有数据行: {len(existing)}，待追加: {len(pending)}（候选 {len(rows)}）")
-    if dry_run:
-        for row in pending:
-            print("追加", row)
-        for row in rows:
-            if (row[0], str(row[1])) in existing:
-                print("更新候选", row[:6])
-        return
-    if not pending and not rows:
-        print("没有需要追加/更新的行，跳过。")
-        return
-
-    backup = f"/tmp/洛克王国世界图鉴Lite.xlsx.bak-{dt.datetime.now():%Y%m%d-%H%M%S}"
-    shutil.copy2(XLSX, backup)
-    print("备份:", backup)
-
-    center = Alignment(horizontal="center", vertical="center")
-    for row in sorted(pending, key=lambda r: r[0]):
-        number = row[0]
-        # 插到「最后一个编号 <= number」的行之后，保持按编号排序
-        insert_at = 2
-        for r in range(2, ws.max_row + 1):
-            v = ws.cell(r, 1).value
-            if v is not None and isinstance(v, (int, float)) and int(v) <= number:
-                insert_at = r + 1
-        # openpyxl 只移动单元格，行高及行样式需要单独平移。
-        for index in sorted(list(ws.row_dimensions), reverse=True):
-            if index >= insert_at:
-                dim = ws.row_dimensions.pop(index)
-                dim.index = index + 1
-                ws.row_dimensions[index + 1] = dim
-        ws.insert_rows(insert_at)
-        if insert_at - 1 in ws.row_dimensions:
-            dim = copy(ws.row_dimensions[insert_at - 1])
-            dim.index = insert_at
-            ws.row_dimensions[insert_at] = dim
-        for col, value in enumerate(row, start=1):
-            cell = ws.cell(insert_at, col, value)
-            cell.alignment = center
-        print(f"  插入第 {insert_at} 行: {number} {row[1]}")
-
-    # 已存在的 S5 行：同步星光值 / 基础洛克贝（×75）
-    index = {}
-    for r in range(2, ws.max_row + 1):
-        n = ws.cell(r, 1).value
-        t = ws.cell(r, 2).value
-        if n is not None:
-            index[(int(n), str(t))] = r
-    updated = 0
-    for row in rows:
-        r = index.get((row[0], str(row[1])))
-        if r is None:
-            continue
-        if row[4] is None:
-            continue
-        if any(ws.cell(r, c).value not in (None, row[c-1]) for c in (5, 6)):
-            print("保留工作簿已有值，需核验:", row[:2])
-            continue
-        if ws.cell(r, 5).value != row[4] or ws.cell(r, 6).value != row[5]:
-            ws.cell(r, 5).value = row[4]
-            ws.cell(r, 6).value = row[5]
-            ws.cell(r, 5).alignment = center
-            ws.cell(r, 6).alignment = center
-            updated += 1
-    print(f"更新已有行: {updated}")
-
-    if not pending and not updated:
-        return
-    wb.save(XLSX)
-    print("已保存", XLSX)
-
-
-def validate(rows):
-    wb = None
-    try:
-        import openpyxl
-        wb = openpyxl.load_workbook(XLSX, data_only=True)
-    except ImportError:
-        return
-    ws = wb["工作表1"]
-    seen = {}
-    for r in range(2, ws.max_row + 1):
-        n = ws.cell(r, 1).value
-        t = ws.cell(r, 2).value
-        if n is None:
-            continue
-        seen.setdefault((int(n), str(t)), 0)
-        seen[(int(n), str(t))] += 1
-    missing = [row for row in rows if (row[0], str(row[1])) not in seen]
-    dup = {k: v for k, v in seen.items() if v > 1}
-    print(f"校验: 数据行 {ws.max_row - 1}，新增缺失 {len(missing)}，重复键 {len(dup)}")
-    for row in missing:
-        print("  缺失:", row[:3])
-    for k, v in dup.items():
-        print("  重复:", k, v)
+    for pid in sorted(previous, key=lambda pid: (int(catalog[pid]["number"]), pid)):
+        pet = {**previous[pid], **catalog[pid]}
+        if pet.get("starlight") is not None:
+            pet["review_gold"] = pet["starlight"] * 50
+        header.append(f"{pid}={lua_literal(pet)},")
+    out = "\n".join(header + ["}", ""])
+    if parse_lua(out).keys() != previous.keys():
+        raise ValueError("S4 序列化后 ID 不一致")
+    if original != out:
+        path.write_text(out, encoding="utf-8")
+    print(f"S4 形态 {len(previous)}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--season", action="store_true", help="生成 S5Season.lua")
     ap.add_argument("--s4", action="store_true", help="按当前 Catalog 重建 S4Season.lua（443-468）")
-    ap.add_argument("--xlsx", action="store_true", help="追加 Excel 行")
+    ap.add_argument("--xlsx", action="store_true", help="按 Wiki 更新 Excel")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不写文件")
     args = ap.parse_args()
+    if args.s4 and not args.dry_run:
+        write_s4()
     if args.s4 and not (args.season or args.xlsx):
-        if not args.dry_run:
-            write_s4()
         return
     do_season = args.season or not args.xlsx
     do_xlsx = args.xlsx or not args.season
 
     rows, roster = build_rows()
+    if do_xlsx:
+        overview = parse_lua((PETS / "EditableOverview.lua").read_text(encoding="utf-8"))
+        sync_workbook(Path(XLSX), read_catalog(), overview, rows, EGG_GROUPS, args.dry_run)
     if do_season and not args.dry_run:
         write_season(roster)
-    if do_xlsx:
-        append_xlsx(rows, dry_run=args.dry_run)
-        if not args.dry_run:
-            validate(rows)
 
 
 if __name__ == "__main__":

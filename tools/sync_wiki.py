@@ -17,6 +17,10 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
+
+from luatab import parse_lua
+
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,41 +73,107 @@ def api(params: dict) -> dict:
             return json.loads(body)
         except Exception as exc:  # noqa: BLE001 - 统一重试
             last = exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 567:
+                break
             if attempt < 2:
                 time.sleep(delay)
     raise RuntimeError(f"API 请求失败: {last}")
 
 
+# 这些模块已退役。只有 API 明确返回 missing 时才保留本地归档。
+HISTORICAL = {
+    PETS,
+    "模块:Pets/SeasonConfig",
+    "模块:Pets/data/Learnsets",
+    "模块:Pets/data/TrainingReference",
+    *(title for title in MODULE_TITLES if title.startswith("模块:精灵图鉴/S5/")),
+}
+REQUIRED_TABLES = {"EditableCatalog", "EditableOverview", "EditableSettings"}
+
+
+def response_pages(titles, data):
+    if not isinstance(data, dict) or "error" in data or "errors" in data:
+        raise ValueError(f"MediaWiki API 错误: {data}")
+    query = data.get("query")
+    pages = query.get("pages") if isinstance(query, dict) else None
+    if not isinstance(pages, list) or "continue" in data:
+        raise ValueError("MediaWiki API 未返回完整的 query.pages")
+    names = [page.get("title") for page in pages if isinstance(page, dict)]
+    if len(pages) != len(titles) or len(names) != len(pages) or set(names) != set(titles):
+        raise ValueError(f"MediaWiki 返回标题与请求不符: {names!r} != {titles!r}")
+    return pages
+
+
+def validate_batch(titles, data):
+    pages = response_pages(titles, data)
+    result = {}
+    for page in pages:
+        title = page["title"]
+        if page.get("missing") is True:
+            if title not in HISTORICAL:
+                raise ValueError(f"现行模块缺页: {title}")
+            result[title] = {"missing": True}
+            continue
+        try:
+            revision, = page["revisions"]
+            content = revision["slots"]["main"]["content"]
+            revid = revision["revid"]
+            size = revision["size"]
+            timestamp = revision["timestamp"]
+            if (type(revid) is not int or revid <= 0 or type(size) is not int
+                    or not isinstance(content, str) or not content.strip()
+                    or len(content.encode("utf-8")) != size
+                    or datetime.fromisoformat(timestamp).tzinfo is None):
+                raise ValueError("无有效内容、修订号、字节数或时间")
+            if title.rsplit("/", 1)[-1] in REQUIRED_TABLES:
+                table = parse_lua(content)
+                if not isinstance(table, dict) or not table:
+                    raise ValueError("现行数据表为空或无法解析")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{title}: 修订无效: {exc}") from exc
+        result[title] = dict(revid=revid, size=size, timestamp=timestamp, content=content)
+    return result
+
+
+REVISION_QUERY = {
+    "action": "query", "prop": "revisions",
+    "rvprop": "ids|timestamp|size|content", "rvslots": "main",
+}
+
+
+def fetch_pinned(titles):
+    """Transport fallback for titles whose combined revision response fails."""
+    info = api({"action": "query", "prop": "info", "titles": "|".join(titles)})
+    result = {}
+    for page in response_pages(titles, info):
+        title = page["title"]
+        if page.get("missing") is True:
+            result.update(validate_batch([title], {"query": {"pages": [page]}}))
+            continue
+        revid = page.get("lastrevid")
+        if type(revid) is not int or revid <= 0:
+            raise ValueError(f"{title}: 无有效现行修订")
+        time.sleep(2.0)
+        response = api({**REVISION_QUERY, "revids": str(revid)})
+        item = validate_batch([title], response)[title]
+        if item.get("revid") != revid:
+            raise ValueError(f"{title}: 未返回请求的修订 {revid}")
+        result[title] = item
+    return result
+
+
 def fetch_batch(titles: list[str]) -> dict[str, dict]:
-    """返回 {标题: {revid, timestamp, size, content}}。"""
-    out: dict[str, dict] = {}
+    """校验完整批次后才返回修订，任何失败都阻断写入。"""
+    out = {}
     for start in range(0, len(titles), 3):
         chunk = titles[start:start + 3]
-        data = api({
-            "action": "query",
-            "prop": "revisions",
-            "rvprop": "ids|timestamp|size|content",
-            "rvslots": "main",
-            "titles": "|".join(chunk),
-        })
-        pages = data.get("query", {}).get("pages", [])
-        by_title = {p["title"]: p for p in pages}
-        for title in chunk:
-            page = by_title.get(title)
-            if page is None:
-                # API 会把不存在的标题规范化后返回，按 missing 处理
-                out[title] = {"missing": True}
-                continue
-            if page.get("missing"):
-                out[title] = {"missing": True}
-                continue
-            rev = page["revisions"][0]
-            out[title] = {
-                "revid": rev["revid"],
-                "timestamp": rev["timestamp"],
-                "size": rev["size"],
-                "content": rev["slots"]["main"]["content"],
-            }
+        try:
+            data = api({**REVISION_QUERY, "titles": "|".join(chunk)})
+        except RuntimeError as exc:
+            print(f"批量请求失败，改按确认的修订号重试: {exc}", file=sys.stderr)
+            out.update(fetch_pinned(chunk))
+        else:
+            out.update(validate_batch(chunk, data))
         time.sleep(2.0)
     return out
 
@@ -140,22 +210,18 @@ def main() -> int:
     for title in MODULE_TITLES:
         path = title_to_path(title)
         rel = os.path.relpath(path, ROOT)
-        item = fetched.get(title, {"missing": True})
+        item = fetched[title]
         if item.get("missing"):
             counts["missing"] += 1
             report.append({"title": title, "path": rel, "status": "missing"})
             print(f"[MISS] {rel}")
             continue
         content = item["content"]
-        if len(content.encode("utf-8")) != item["size"]:
-            raise ValueError(f"{title}: API 返回字节数与修订不符")
         local = read_text(path)
         if local is None:
             status = "added"
         elif local == content:
             status = "same"
-        elif local.rstrip("\n") == content.rstrip("\n"):
-            status = "changed"
         else:
             status = "changed"
         counts[status] += 1
