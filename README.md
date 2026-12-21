@@ -4,6 +4,8 @@
 
 > 数据仅作整理与归档，一切数值以[洛克王国世界 WIKI](https://wiki.biligame.com/nrc)实时页面为准。本项目不保证与游戏内最新版本完全同步。
 
+[olddata/](./olddata/) 保存更新前 main 提交 `f98d670c978b3fe3971adbff6af0ec36de9ef81f` 的完整 `data/` 快照，供历史核对与恢复。日常查询和同步仍使用 `data/`。
+
 ## 目录结构
 
 ```text
