@@ -44,11 +44,12 @@ python3 tools/query_pet.py 443 --all
 ```bash
 python3 tools/sync_wiki.py            # 只比对
 python3 tools/sync_wiki.py --apply    # 写入 data/wiki_modules
-python3 tools/s5_sync.py --season     # 解码 S5 并更新 data/seasons/S5Season.lua
+python3 tools/s5_sync.py --xlsx --dry-run  # 预览表格候选
+python3 tools/s5_sync.py              # 按新图鉴同步 S5 与 Excel（需 openpyxl）
 python3 tools/s5_sync.py --s4         # 按 Catalog 重建 data/seasons/S4Season.lua
 ```
 
-默认查询全部来源。`--source catalog` 只查 WIKI Catalog，`--source seasons` 查所有独立赛季文件；`--season S5` 可限制到单个赛季。查询适配器自动发现 `data/seasons/S数字Season.lua`，因此添加 `S5Season.lua`、`S6Season.lua` 后无需修改脚本中的赛季列表。多来源记录按 `pet_id` 路由到统一视图，赛季文件中的非空字段优先，原始 Lua 文件仍独立保存。
+默认查询全部来源。`--source catalog` 只查 WIKI EditableCatalog，`--source seasons` 查所有独立赛季文件；`--season S5` 可限制到单个赛季。查询适配器自动发现 `data/seasons/S数字Season.lua`，因此添加 `S5Season.lua`、`S6Season.lua` 后无需修改脚本中的赛季列表。多来源记录按 `pet_id` 路由到统一视图，赛季文件中的非空字段优先，原始 Lua 文件仍独立保存。
 
 数字参数按图鉴编号查询；名称支持部分匹配；`pet_` 参数按精灵 ID 查询。多个形态可用 `--all` 显示。
 
@@ -75,7 +76,7 @@ python3 -m http.server 8000 --directory site
 
 | 文件 | 内容 |
 |---|---|
-| `data/wiki_modules/Pets/data/Catalog.lua` | 精灵编号、名称、属性、种族值、蛋组、蛋重、性别比例、身高体重、星光值、洛克贝等图鉴资料 |
+| `data/wiki_modules/Pets/EditableCatalog.lua` | 精灵编号、名称、属性、种族值、蛋组、蛋重、性别比例、身高体重、星光值、洛克贝等图鉴资料 |
 | `data/wiki_modules/Pets/data/Config.lua` | 血统列表及构建形态等全局配置 |
 | `data/wiki_modules/Pets/data/Evolutions.lua` | 进化阶段与关系 |
 | `data/wiki_modules/Pets/data/Handbooks.lua` | 栖息地、图鉴标题、话题、进度与奖励 |
@@ -92,7 +93,7 @@ python3 -m http.server 8000 --directory site
 | `data/wiki_modules/Pets/Theme.lua` | 系别主题色 |
 | `data/wiki_modules/Pets.lua` | `Module:Pets` 主模块（数据装配与渲染逻辑） |
 | `data/wiki_modules/Pets/SeasonConfig.lua` | 赛季视图配置：指向 `精灵图鉴/S5` |
-| `data/wiki_modules/Pets/SeasonData.lua` | 旧格式只读适配器：合并旧表与 S5 赛季数据 |
+| `data/wiki_modules/Pets/SeasonData.lua` | 公开图鉴适配器，引用 Editable 系列和 Codex 模块 |
 | `data/wiki_modules/精灵图鉴/S5/配置.lua` | S5 赛季清单与 `dragon-tuples-1` 编码参数 |
 | `data/wiki_modules/精灵图鉴/S5/数据/精灵.lua` | S5 精灵 Roster（压缩，解码后 32 条） |
 | `data/wiki_modules/精灵图鉴/S5/数据/辅助.lua` | S5 的 Overview/Evolutions/Handbooks/Index/Types 补丁 |
@@ -100,13 +101,15 @@ python3 -m http.server 8000 --directory site
 
 ### 独立赛季数据
 
-`data/seasons/` 按赛季存放独立数据。`S4Season.lua` 保存 S4 月涌狂想赛季资料（图鉴 **443–468**，26 条）；`S5Season.lua` 保存 S5 圣龙宝藏赛季资料（245、254、469–496，共 **32 个形态**），由 WIKI `模块:精灵图鉴/S5/*` 解码后整理，并手工补全 `starlight`（星光值）与 `review_gold`（×50 口径；页面/基础洛克贝为 ×75）。S5 已完成 **30/32** 个形态的星光值；494 呆呆铃、495 跳跳铃待实测，496 铃兰夫人已确认 80；首领化形态统一按 80。后续赛季各自新增 `S6Season.lua` 等文件，不必改写 WIKI 原始模块，也不需要改动查询器或网页代码。
+`data/seasons/` 按赛季存放独立数据。`S4Season.lua` 保存 S4 月涌狂想赛季资料（图鉴 **443–468**，26 条）。`S5Season.lua` 按 `Pets/EditableOverview` 的 S5 标记收录 **41 个形态**，其中 9 个是编号 002–010 的「陪伴阿布的样子」。当前数据取自 `Pets/EditableCatalog`，本地旧压缩模块补充技能关联。已知星光值 32/41，另外 9 个活动形态的星光值和雌雄比例暂缺。480 鸡麻麻保留人工值 60（上游为 42），待复核。
+
+Wiki 改版后，`Pets/data/Catalog`、`SeasonConfig` 和压缩包等历史文件仍保留。同步脚本遇到缺页不会删除本地文件。新增的 `EditableSettings`、`EditableIndex`、`EditableReferencePages` 和 `Codex/{Records,References}` 用于归档公开图鉴配置与引用逻辑。脚本仅解析 Lua 数据表，不执行模块。
 
 S4 文件从 WIKI Catalog 原始记录整理，并按项目约定补充 `starlight`（星光值）和 `review_gold`（洛克贝，星光值×50）。WIKI 原始数据与手工维护字段的来源不同，更新时应分别核对、分别保留。
 
 ### 图鉴工作簿
 
-`data/spreadsheets/洛克王国世界图鉴Lite.xlsx` 汇总图鉴编号、家族、属性、蛋组、雌雄比例、身高体重、星光值、洛克贝、精灵蛋范围、赛季和分类等字段。
+`data/spreadsheets/洛克王国世界图鉴Lite.xlsx` 汇总图鉴编号、家族、属性、蛋组、雌雄比例、身高体重、星光值、洛克贝、精灵蛋范围、赛季和分类等字段。按编号和完整形态名去重，S5 活动形态按精灵蛋来源和进化链归类。仓库 review_gold 为星光值 ×50，Excel 基础洛克贝为 ×75。
 
 ## 版权与许可
 
@@ -118,10 +121,8 @@ S4 文件从 WIKI Catalog 原始记录整理，并按项目约定补充 `starlig
 ## 更新时间
 
 - WIKI 数据抓取开始时间：北京时间 2026-09-10 14:43:58（UTC+8）。
-- 最近一次 WIKI 数据核验：北京时间 2026-11-19 14:48:30（UTC+8）——版本升至 `s5-2026-11-19`，`pet_count=633`，S5 `last_number=496`；**新增 S5 精灵 494 呆呆铃、495 跳跳铃、496 铃兰夫人**，`S5Season.lua` 扩至 32 个形态；496 铃兰夫人已确认 80（回顾 6000），494–495 待实测。
-- 最近一次工作簿整理：北京时间 2026-09-10 16:45:45（UTC+8），调整表格列顺序并修正部分精灵资料。
-- 最近一次数值修正：北京时间 2026-11-20 18:13:43（UTC+8）——铃兰夫人（496）确认星光值 80 / 基础洛克贝 6000。
-- 最近一次赛季数据补充：北京时间 2026-11-19 14:49:24（UTC+8）——`S5Season.lua` 扩至 32 个形态（新增 494 呆呆铃、495 跳跳铃、496 铃兰夫人），Excel 追加 3 行；496 已确认 80，494–495 待实测。
+- 最近一次 WIKI 核验为北京时间 2026-12-21 16:08:06（UTC+8），EditableCatalog 修订 24175，共 674 个有编号形态。
+- 最近一次赛季和工作簿同步为北京时间 2026-12-21 16:10:03（UTC+8），新增 9 个活动形态，Excel 共 600 条。494 呆呆铃、495 跳跳铃按 Wiki 补录星光值 32、56，496 铃兰夫人保留 80。
 - 每周一自动检测wiki更新，由PicoClaw驱动。
 - 更新规范：此后每次数据更新，均须在 README「更新时间」记录**完整详细时间**（北京时间，精确到秒并标注 UTC+8），不得以月/年级别的模糊时间代替。
 - 最新资料请查阅 [洛克王国世界 WIKI 精灵图鉴](https://wiki.biligame.com/nrc/精灵图鉴)。

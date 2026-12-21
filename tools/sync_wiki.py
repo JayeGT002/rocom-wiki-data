@@ -35,7 +35,9 @@ PET_DATA = [
     "TrainingReference", "Types",
 ]
 MODULE_TITLES = (
-    [PETS]
+    [f"模块:Pets/Editable{name}" for name in ("Catalog", "Overview", "Settings", "Index", "ReferencePages")]
+    + ["模块:Codex/Records", "模块:Codex/References"]
+    + [PETS]
     + [f"模块:Pets/{name}" for name in
        ("EvolutionConditions", "SeasonConfig", "SeasonData", "Theme")]
     + [f"模块:Pets/data/{name}" for name in PET_DATA]
@@ -145,6 +147,8 @@ def main() -> int:
             print(f"[MISS] {rel}")
             continue
         content = item["content"]
+        if len(content.encode("utf-8")) != item["size"]:
+            raise ValueError(f"{title}: API 返回字节数与修订不符")
         local = read_text(path)
         if local is None:
             status = "added"

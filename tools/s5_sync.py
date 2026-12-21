@@ -14,12 +14,14 @@ S5 起 WIKI 改用「按赛季压缩模块」：模块:精灵图鉴/S5/配置 �
 """
 
 import argparse
+from copy import copy
 import datetime as dt
 import json
 import os
 import re
 import shutil
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from luatab import array, lua_literal, parse_lua  # noqa: E402
@@ -210,11 +212,26 @@ def load_catalog_rows():
 
 def build_rows():
     config, roster, aux, _, _ = load_s5()
-    roster = {k: v for k, v in roster.items() if v.get("number")}
-    for pid, fields in read_existing_fields().items():
-        if pid in roster:
-            roster[pid].update(fields)
+    pets = Path(ROOT) / "data/wiki_modules/Pets"
+    catalog = parse_lua((pets / "EditableCatalog.lua").read_text(encoding="utf-8"))
+    overview = parse_lua((pets / "EditableOverview.lua").read_text(encoding="utf-8"))
+    ids = {pid for pid, meta in overview.items() if meta.get("season") == "S5"}
+    previous = parse_lua(Path(SEASON_PATH).read_text(encoding="utf-8")) if Path(SEASON_PATH).exists() else {}
+    missing = (previous.keys() - ids) | (ids - catalog.keys())
+    if missing:
+        raise ValueError(f"S5 数据不完整，需人工核验: {sorted(missing)}")
     chains = build_chains(aux)
+    manual = read_existing_fields()
+    current = {}
+    for pid in sorted(ids):
+        pet = catalog[pid]
+        if not pet.get("number") or pet.get("id") != pid:
+            raise ValueError(f"S5 编号或 ID 异常: {pid}")
+        # 保留旧压缩包独有的技能关联，其他字段使用新图鉴，人工字段优先。
+        current[pid] = {**roster.get(pid, {}), **pet, **manual.get(pid, {})}
+        if pet.get("stage") == 1 and pet.get("evolution_id"):
+            chains[pet["evolution_id"]] = [pet]
+    roster = current
     cats = classify_roster(roster)
     season_label = f"S5 {config['current']['name']}"
     rows = load_catalog_rows()
@@ -246,9 +263,9 @@ def write_season(roster):
     manual = read_existing_fields()
     header = [
         "-- S5 圣龙宝藏 赛季新增/改版精灵数据（对应图鉴 Excel 的 S5 行）",
-        "-- 来源: 洛克王国世界WIKI 模块:精灵图鉴/S5/数据/精灵 + /数据/辅助（dragon-tuples-1 解码）",
-        "-- 范围: 图鉴 245/254（首领化新形态）与 469-496，共 32 个形态",
-        "-- 维护: starlight / review_gold / gender_ratio 为手工字段；重新同步时保留，缺失表示待实测",
+        "-- 来源: 洛克王国世界WIKI 模块:Pets/EditableCatalog + EditableOverview，旧 S5 压缩包补充关联",
+        "-- 范围: EditableOverview 标记为 S5 的形态",
+        "-- 维护: starlight / review_gold / gender_ratio 优先保留已有值，空缺从图鉴补充",
         "-- 口径: review_gold = 星光值 ×50（数据仓口径）；站点展示/实测金币按 ×75 换算",
         "-- 约定: 首领化形态（245、254、超能阿布）统一按星光值 80 计",
         "-- 版权: 数据来自洛克王国世界WIKI，遵循 CC BY-NC-SA 4.0",
@@ -359,7 +376,17 @@ def append_xlsx(rows, dry_run=False):
             v = ws.cell(r, 1).value
             if v is not None and isinstance(v, (int, float)) and int(v) <= number:
                 insert_at = r + 1
+        # openpyxl 只移动单元格，行高及行样式需要单独平移。
+        for index in sorted(list(ws.row_dimensions), reverse=True):
+            if index >= insert_at:
+                dim = ws.row_dimensions.pop(index)
+                dim.index = index + 1
+                ws.row_dimensions[index + 1] = dim
         ws.insert_rows(insert_at)
+        if insert_at - 1 in ws.row_dimensions:
+            dim = copy(ws.row_dimensions[insert_at - 1])
+            dim.index = insert_at
+            ws.row_dimensions[insert_at] = dim
         for col, value in enumerate(row, start=1):
             cell = ws.cell(insert_at, col, value)
             cell.alignment = center
@@ -377,6 +404,11 @@ def append_xlsx(rows, dry_run=False):
         r = index.get((row[0], str(row[1])))
         if r is None:
             continue
+        if row[4] is None:
+            continue
+        if any(ws.cell(r, c).value not in (None, row[c-1]) for c in (5, 6)):
+            print("保留工作簿已有值，需核验:", row[:2])
+            continue
         if ws.cell(r, 5).value != row[4] or ws.cell(r, 6).value != row[5]:
             ws.cell(r, 5).value = row[4]
             ws.cell(r, 6).value = row[5]
@@ -385,6 +417,8 @@ def append_xlsx(rows, dry_run=False):
             updated += 1
     print(f"更新已有行: {updated}")
 
+    if not pending and not updated:
+        return
     wb.save(XLSX)
     print("已保存", XLSX)
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
-CATALOG = DATA_DIR / "wiki_modules/Pets/data/Catalog.lua"
+CATALOG = DATA_DIR / "wiki_modules/Pets/EditableCatalog.lua"
 SEASONS_DIR = DATA_DIR / "seasons"
 
 TOKEN_RE = re.compile(
